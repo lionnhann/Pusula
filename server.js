@@ -218,6 +218,7 @@ const server = http.createServer(async (req, res) => {
     if ((req.method === "GET" || req.method === "HEAD") && pathname.startsWith("/media/")) return serveMedia(req, res, pathname.slice(7));
     if (req.method === "PUT" && pathname === "/media-up") return mediaUp(req, res, url);
     if (req.method === "PUT" && pathname === "/live-up") return liveUp(req, res, url);
+    if (req.method === "PUT" && pathname === "/site-up") return siteUp(req, res);
     if (req.method === "GET" && pathname === "/live-seg") return liveSeg(req, res, url);
     if (pathname.startsWith("/f/")) return portalHandle(req, res, url, pathname);
     if (pathname.startsWith("/r/")) return bookHandle(req, res, url, pathname);
@@ -5585,6 +5586,103 @@ S("c_unban", needProf, (req, res) => {
 });
 // ===== END PACK201 =====
 
+// ===== BEGIN PACK203 =====
+// Yönetim sayfasından site zip'i yükleyip sunucudaki public/ klasörünü güncelleme (GitHub/SFTP gerekmez).
+// Yalnızca ADMIN_TOKEN (en az 16 karakter) bilen yönetici kullanabilir; yedek alır, geri alınabilir.
+const SITE_EXT = new Set([".html", ".js", ".css", ".json", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".ico", ".webmanifest", ".txt", ".xml", ".woff", ".woff2"]);
+const SITE_BAK = path.join(path.dirname(DB_PATH), "site-yedek");
+let siteBusy = false;
+function readRawBody(req, max) {
+  return new Promise((resolve, reject) => {
+    let n = 0, over = false; const ch = [];
+    req.on("data", c => { n += c.length; if (n > max) { if (!over) { over = true; ch.length = 0; reject({ status: 413, error: "too_large" }); } } else if (!over) ch.push(c); });
+    req.on("end", () => { if (!over) resolve(Buffer.concat(ch)); });
+    req.on("error", reject);
+  });
+}
+function zipEntries(buf) {
+  const eo = buf.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  if (eo < 0 || buf.length - eo < 22) throw new Error("zip_bad");
+  const total = buf.readUInt16LE(eo + 10), cdSize = buf.readUInt32LE(eo + 12), cdOff = buf.readUInt32LE(eo + 16);
+  if (total === 0xffff || cdOff === 0xffffffff) throw new Error("zip_unsupported");
+  if (total > 3000 || cdOff + cdSize > buf.length) throw new Error("zip_bad");
+  const out = []; let p = cdOff;
+  for (let i = 0; i < total; i++) {
+    if (p + 46 > buf.length || buf.readUInt32LE(p) !== 0x02014b50) throw new Error("zip_bad");
+    const nl = buf.readUInt16LE(p + 28), el = buf.readUInt16LE(p + 30), cl = buf.readUInt16LE(p + 32);
+    out.push({ flags: buf.readUInt16LE(p + 8), method: buf.readUInt16LE(p + 10), crc: buf.readUInt32LE(p + 16), csz: buf.readUInt32LE(p + 20), usz: buf.readUInt32LE(p + 24), lho: buf.readUInt32LE(p + 42), name: buf.subarray(p + 46, p + 46 + nl).toString("utf8") });
+    p += 46 + nl + el + cl;
+  }
+  return out;
+}
+function zipRead(buf, e) {
+  if (e.flags & 1) throw new Error("zip_unsupported");
+  const p = e.lho; if (p + 30 > buf.length || buf.readUInt32LE(p) !== 0x04034b50) throw new Error("zip_bad");
+  const s = p + 30 + buf.readUInt16LE(p + 26) + buf.readUInt16LE(p + 28);
+  if (s + e.csz > buf.length) throw new Error("zip_bad");
+  const raw = buf.subarray(s, s + e.csz); let d;
+  if (e.method === 0) d = raw; else if (e.method === 8) { try { d = zlib.inflateRawSync(raw, { maxOutputLength: e.usz + 1 }); } catch (x) { throw new Error("zip_bad"); } } else throw new Error("zip_unsupported");
+  if (d.length !== e.usz) throw new Error("zip_bad");
+  if (typeof zlib.crc32 === "function" && (zlib.crc32(d) >>> 0) !== e.crc) throw new Error("zip_bad");
+  return d;
+}
+function siteName(n) { // "" = yok say, hata = tehlikeli yol
+  n = String(n).replace(/\\/g, "/");
+  if (n.endsWith("/")) return "";
+  if (/^\/|^[A-Za-z]:|\0/.test(n)) throw new Error("bad_path");
+  const seg = n.split("/").filter(s => s !== "" && s !== ".");
+  if (seg.some(s => s === "..")) throw new Error("bad_path");
+  if (seg[0] === "__MACOSX" || seg.some(s => s.startsWith("."))) return "";
+  return seg.join("/");
+}
+function siteBackups() { try { return fs.readdirSync(SITE_BAK).filter(d => /^\d{4}-/.test(d) && fs.statSync(path.join(SITE_BAK, d)).isDirectory()).sort(); } catch (e) { return []; } }
+function siteVer() { try { const m = /pusula-v\d+/.exec(fs.readFileSync(path.join(PUB, "sw.js"), "utf8")); return m ? m[0] : ""; } catch (e) { return ""; } }
+function siteOn(req, res) { if (!admOk(req, res)) return false; if (ADMIN_TOKEN.length < 16) { res.json({ error: "token_short" }, 400); return false; } return true; }
+async function siteUp(req, res) {
+  if (!siteOn(req, res)) return;
+  if (siteBusy) return res.json({ error: "busy" }, 429);
+  siteBusy = true; let bdir = "";
+  try {
+    const buf = await readRawBody(req, 40 * 1024 * 1024);
+    let ents = zipEntries(buf).map(e => ({ e, n: siteName(e.name) })).filter(x => x.n);
+    if (ents.length && ents.every(x => x.n.includes("/")) && new Set(ents.map(x => x.n.split("/")[0])).size === 1) ents = ents.map(x => ({ e: x.e, n: x.n.split("/").slice(1).join("/") })).filter(x => x.n);
+    const skipped = [], files = []; let tot = 0;
+    for (const x of ents) {
+      if (!SITE_EXT.has(path.extname(x.n).toLowerCase())) { skipped.push(x.n); continue; }
+      if (x.e.usz > 30 * 1048576 || (tot += x.e.usz) > 100 * 1048576) throw new Error("too_big");
+      files.push({ n: x.n, d: zipRead(buf, x.e) });
+    }
+    const idx = files.find(f => f.n === "index.html");
+    if (!idx) throw new Error("no_index");
+    if (!/id="main"/.test(idx.d.toString("utf8"))) throw new Error("not_app");
+    fs.mkdirSync(SITE_BAK, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-"); bdir = path.join(SITE_BAK, stamp);
+    if (fs.existsSync(PUB)) fs.cpSync(PUB, bdir, { recursive: true }); else fs.mkdirSync(bdir, { recursive: true });
+    for (const f of files) {
+      const t = path.join(PUB, f.n); if (!t.startsWith(PUB + path.sep)) throw new Error("bad_path");
+      fs.mkdirSync(path.dirname(t), { recursive: true });
+      const tmp = t + ".tmp" + process.pid; fs.writeFileSync(tmp, f.d); fs.renameSync(tmp, t);
+    }
+    siteBackups().slice(0, -3).forEach(d => { try { fs.rmSync(path.join(SITE_BAK, d), { recursive: true, force: true }); } catch (e) { /* yoksay */ } });
+    INDEX = null; LANGPACKS = null;
+    res.json({ ok: true, files: files.length, skipped: skipped.slice(0, 20), backup: stamp, sw: siteVer() });
+  } catch (e) {
+    if (bdir && fs.existsSync(bdir)) { try { fs.cpSync(bdir, PUB, { recursive: true, force: true }); INDEX = null; } catch (x) { /* yoksay */ } }
+    if (e && e.status) return res.json({ error: e.error }, e.status);
+    const m = String((e && e.message) || ""); res.json({ error: /^(zip_bad|zip_unsupported|bad_path|too_big|no_index|not_app)$/.test(m) ? m : "server_error" }, /^(zip_|bad_|too_|no_|not_)/.test(m) ? 400 : 500);
+  } finally { siteBusy = false; }
+}
+app.post("/api/admin/site_info", (req, res) => {
+  if (!siteOn(req, res)) return;
+  res.json({ ok: true, sw: siteVer(), backups: siteBackups().reverse() });
+});
+app.post("/api/admin/site_geri", (req, res) => {
+  if (!siteOn(req, res)) return;
+  const b = siteBackups(); if (!b.length) return res.json({ error: "no_backup" }, 404);
+  try { fs.cpSync(path.join(SITE_BAK, b[b.length - 1]), PUB, { recursive: true, force: true }); INDEX = null; LANGPACKS = null; res.json({ ok: true, from: b[b.length - 1], sw: siteVer() }); }
+  catch (e) { res.json({ error: "server_error" }, 500); }
+});
+// ===== END PACK203 =====
 if (require.main === module) {
   if (BK_ON) {
     setTimeout(() => bkRun(true), 4000);

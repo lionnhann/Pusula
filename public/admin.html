@@ -32,7 +32,7 @@ input{width:100%}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.sp
  <button id="go" class="pr">Giriş</button>
 </div>
 <div id="app" hidden>
- <div class="tabs" id="tabs"><button data-t="sum" class="on">Özet</button><button data-t="rep">Şikâyetler</button><button data-t="hid">Gizlenenler</button><button data-t="usr">Kullanıcılar</button><button data-t="pst">Gönderiler</button></div>
+ <div class="tabs" id="tabs"><button data-t="sum" class="on">Özet</button><button data-t="rep">Şikâyetler</button><button data-t="hid">Gizlenenler</button><button data-t="usr">Kullanıcılar</button><button data-t="pst">Gönderiler</button><button data-t="site">Site</button></div>
  <p id="msg" class="msg"></p>
  <div id="view"></div>
 </div>
@@ -54,7 +54,19 @@ $("#out").onclick=()=>{TOK="";try{sessionStorage.removeItem("pusula_adm")}catch(
 $("#tabs").onclick=e=>{const b=e.target.closest("button");if(b)tab(b.dataset.t)};
 let CUR="sum";
 async function tab(t){CUR=t;document.querySelectorAll("#tabs button").forEach(b=>b.classList.toggle("on",b.dataset.t===t));say("");const v=$("#view");v.innerHTML='<p class="mu">Yükleniyor…</p>';
- if(t==="sum")return sum(v);if(t==="rep")return rep(v);if(t==="hid")return hid(v);if(t==="usr")return usr(v);return pst(v)}
+ if(t==="sum")return sum(v);if(t==="rep")return rep(v);if(t==="hid")return hid(v);if(t==="usr")return usr(v);if(t==="site")return site(v);return pst(v)}
+const SERR={no_index:"Zip'in içinde index.html yok. Pusula-site-github.zip dosyasını seçtiğinden emin ol.",not_app:"index.html Pusula uygulaması değil; yanlış zip seçilmiş olabilir.",zip_bad:"Zip dosyası bozuk ya da okunamadı.",zip_unsupported:"Bu zip biçimi desteklenmiyor (şifreli ya da çok büyük).",bad_path:"Zip içinde güvenli olmayan bir dosya yolu var.",too_big:"Zip içindeki dosyalar çok büyük.",busy:"Başka bir güncelleme sürüyor, biraz bekle.",too_large:"Dosya 40 MB'tan büyük.",unauthorized:"Yönetici anahtarı hatalı.",token_short:"Sunucuda ADMIN_TOKEN en az 16 karakter olmalı."};
+async function site(v){const r=await api("site_info");
+ if(r.s===400){v.innerHTML='<div class="card"><p style="color:var(--bad)">Site güncelleme kapalı: sunucudaki ADMIN_TOKEN en az 16 karakter olmalı.</p></div>';return}
+ if(r.s!==200){v.innerHTML='<p style="color:var(--bad)">Alınamadı.</p>';return}
+ v.innerHTML='<div class="card"><h2>Siteyi güncelle</h2><p class="mu">Şu anki sürüm: <b>'+esc(r.sw||"bilinmiyor")+'</b> · Yedek sayısı: '+esc((r.backups||[]).length)+'</p><p class="mu">Paketteki <b>Pusula-site-github.zip</b> dosyasını seç. Sunucu önce yedek alır, sonra dosyaları değiştirir. Yanlış giderse "Geri al" ile eski siteye döner. Sunucu kodu (server.js) bu yolla değişmez.</p><input id="sz" type="file" accept=".zip,application/zip"><div class="row" style="margin-top:10px"><button id="su" class="pr">Yükle ve güncelle</button><button id="sg" class="bad">Son yedeğe geri al</button></div></div>';
+ $("#su").onclick=async()=>{const f=$("#sz").files[0];if(!f){say("Önce zip dosyasını seç.",1);return}
+  $("#su").disabled=true;say("Yükleniyor…");
+  try{const x=await fetch("/site-up",{method:"PUT",headers:{"x-admin-token":TOK,"Content-Type":"application/zip"},body:f});const j=await x.json().catch(()=>({}));
+   if(x.ok&&j.ok){await tab("site");say("Güncellendi: "+j.files+" dosya, sürüm "+(j.sw||"?")+". Açık sayfalar bir sonraki açılışta yenilenir.");return}
+   say(SERR[j.error]||("Hata: "+(j.error||x.status)),1)}catch(e){say("Bağlantı hatası.",1)}
+  $("#su").disabled=false};
+ $("#sg").onclick=async()=>{if(!confirm("Son yedeğe dönülsün mü?"))return;const g=await api("site_geri");if(g.s===200){await tab("site");say("Geri alındı: "+g.from)}else say(g.s===404?"Yedek yok.":"Geri alınamadı.",1)}}
 async function sum(v){const r=await api("stats");if(r.s!==200){v.innerHTML='<p style="color:var(--bad)">Alınamadı.</p>';return}
  const S=[["Kullanıcı",r.users],["Son 7 gün yeni",r.users7],["Profil",r.profiles],["Paylaşım",r.posts],["Son 7 gün paylaşım",r.posts7],["Aktif hikâye",r.stories],["Mesaj (şifreli)",r.msgs],["Grup",r.groups],["Açık şikâyet",r.reports],["Yasaklı",r.bans],["Şifreleme anahtarı",r.e2e_keys]];
  v.innerHTML='<div class="card"><div class="stats">'+S.map(x=>`<div class="stat"><b>${esc(x[1])}</b><span>${esc(x[0])}</span></div>`).join("")+'</div></div><p class="mu">Mesaj içerikleri uçtan uca şifreli olduğu için burada görünmez; yalnızca şikâyet edilen mesajın metni kanıt olarak gelir.</p>'}
